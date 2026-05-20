@@ -171,21 +171,28 @@ public:
         UInt64 total_api_calls = 0;
         UInt64 total_input_tokens = 0;
 
+        UInt64 rows_processed = 0; /// rows that received an AI result
+        UInt64 rows_skipped = 0; /// rows that received a default value due to quota or error
+
         for (size_t batch_start = 0; batch_start < live_rows.size(); batch_start += max_batch_size)
         {
-            if (quota.checkQuotas())
-                break;
+            size_t batch_size = std::min(max_batch_size, live_rows.size() - batch_start);
 
-            size_t batch_end = std::min(batch_start + max_batch_size, live_rows.size());
+            if (quota.checkQuotas())
+            {
+                rows_skipped += live_rows.size() - batch_start;
+                break;
+            }
 
             AIEmbeddingRequest ai_embedding_request;
             ai_embedding_request.model = nc.model;
             ai_embedding_request.dimensions = dimensions;
-            ai_embedding_request.inputs.reserve(batch_end - batch_start);
+            ai_embedding_request.inputs.reserve(batch_size);
 
-            for (size_t k = batch_start; k < batch_end; ++k)
+            for (size_t k = batch_start; k < batch_start + batch_size; ++k)
                 ai_embedding_request.inputs.emplace_back(text_data_column.getDataAt(live_rows[k]));
 
+            bool batch_succeeded = false;
             for (UInt64 attempt = 0; attempt <= max_retries; ++attempt)
             {
                 try
@@ -199,6 +206,7 @@ public:
                         "Number of inputs does not match number of output embeddings");
                     for (size_t k = 0; k < ai_embedding_response.embeddings.size(); ++k)
                         embeddings[live_rows[batch_start + k]] = std::move(ai_embedding_response.embeddings[k]);
+                    batch_succeeded = true;
                     break;
                 }
                 catch (const Exception & e)
@@ -222,6 +230,11 @@ public:
                     throw;
                 }
             }
+
+            if (batch_succeeded)
+                rows_processed += batch_size;
+            else
+                rows_skipped += batch_size;
         }
 
         auto data_col = ColumnVector<Float32>::create(); /// float32 is standard embedding API output
@@ -234,8 +247,6 @@ public:
         if (dimensions > 0)
             data_vec.reserve(live_rows.size() * dimensions);
 
-        UInt64 rows_processed = 0;
-        UInt64 rows_skipped = 0;
         UInt64 current_offset = 0;
 
         /// Match embeddings back to input rows
@@ -246,11 +257,6 @@ public:
             {
                 data_vec.insert(data_vec.end(), vec.begin(), vec.end());
                 current_offset += vec.size();
-                ++rows_processed;
-            }
-            else
-            {
-                ++rows_skipped;
             }
             offsets_vec.push_back(current_offset);
         }
